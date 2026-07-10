@@ -114,6 +114,8 @@ class ArrayViewer:
         self._gen_counter = count()
         self._current_gen: int = 0
         self._futures: dict[Future[DataResponse], int] = {}
+        # whether a debounced call to _dispatch_request_data is already scheduled
+        self._request_data_pending = False
 
         # mapping of channel keys to their respective controllers
         # where None is the default channel
@@ -746,14 +748,43 @@ class ArrayViewer:
     # The request cycle looks like this:
     # 1. something changes on the model requiring new data
     # 2. _request_data is called
-    # 3. build_slice_requests returns request objects
-    # 4. each request is submitted as a future
-    # 5. when the future resolves, `_on_data_response_ready` draws the response.
+    # 3. (async mode only) dispatch is debounced by _REQUEST_DEBOUNCE_MSEC
+    # 4. _dispatch_request_data calls build_slice_requests for request objects
+    # 5. each request is submitted as a future
+    # 6. when the future resolves, `_on_data_response_ready` draws the response.
+
+    # Debounce interval for coalescing rapid-fire _request_data calls (e.g. a
+    # slider being dragged) into a single dispatch. Without this, each call
+    # cancels the previous in-flight fetch and starts a new one; during a fast
+    # drag, valueChanged can fire faster than a single fetch can complete, so
+    # every fetch gets superseded before it ever finishes and the view only
+    # catches up once the drag pauses. Programmatic playback doesn't hit this
+    # because it already throttles index changes to a fixed FPS-derived
+    # interval -- this gives manual dragging the same breathing room.
+    _REQUEST_DEBOUNCE_MSEC = 20
 
     def _request_data(self) -> None:
-        """Fetch and update the displayed data.
+        """Request that the displayed data be fetched and updated.
 
         This is called (frequently) when anything changes that requires a redraw.
+        In async mode, dispatch is debounced (see `_REQUEST_DEBOUNCE_MSEC`) so that
+        a burst of rapid calls collapses into a single fetch of the latest state.
+        """
+        if not self._async:
+            self._dispatch_request_data()
+            return
+        if self._request_data_pending:
+            return  # already scheduled -- it will pick up the latest state
+        self._request_data_pending = True
+        _app.call_later(self._REQUEST_DEBOUNCE_MSEC, self._on_debounced_request_data)
+
+    def _on_debounced_request_data(self) -> None:
+        self._request_data_pending = False
+        self._dispatch_request_data()
+
+    def _dispatch_request_data(self) -> None:
+        """Fetch and update the displayed data.
+
         It fetches the current data slice from the model and updates the image handle.
         """
         if not self._data_wrapper:
