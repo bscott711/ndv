@@ -1,7 +1,13 @@
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from rendercanvas import BaseRenderCanvas
+
+# Strong references to the pending `destroyed` slots of live Qt canvases.  See the
+# comment in `QRenderWidget.__init__`.
+_DESTROYED_SLOTS: "set[Callable[..., None]]" = set()
 
 
 def rendercanvas_class() -> "type[BaseRenderCanvas]":
@@ -9,10 +15,39 @@ def rendercanvas_class() -> "type[BaseRenderCanvas]":
 
     frontend = gui_frontend()
     if frontend == GuiFrontend.QT:
+        import weakref
+
         import rendercanvas.qt
         from qtpy.QtCore import QSize
 
         class QRenderWidget(rendercanvas.qt.QRenderWidget):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                # Deleting a parent deletes this widget without a close event, so
+                # nothing calls `close()` and the canvas stays registered in
+                # rendercanvas' loop (kept alive by its pygfx renderer).  At app quit
+                # the loop then closes it and raises "wrapped C/C++ object of type
+                # QRenderWidget has been deleted".  When Qt destroys the widget, mark
+                # the canvas closed: the loop then skips it and rendercanvas runs its
+                # own `close()` later (`get_canvases(close_closed=True)`), which
+                # unregisters it without touching the dead C++ object.  Don't call
+                # `close()` here: `destroyed` fires inside the C++ destructor and
+                # `close()` would release the wgpu context right there.
+                ref = weakref.ref(self)
+
+                def _on_destroyed(*_: object) -> None:
+                    _DESTROYED_SLOTS.discard(_on_destroyed)
+                    if (cv := ref()) is not None:
+                        cv._is_closed = True
+
+                # sip exposes the slot to the garbage collector only through this
+                # widget, so a slot that holds state (a closure) looks like part of
+                # the widget's garbage cycle: the GC clears it before the widget's
+                # C++ destructor emits `destroyed`, and calling it then crashes
+                # natively.  Keep it reachable from here until it has run.
+                _DESTROYED_SLOTS.add(_on_destroyed)
+                self.destroyed.connect(_on_destroyed)
+
             def sizeHint(self) -> QSize:
                 return QSize(self.width(), self.height())
 

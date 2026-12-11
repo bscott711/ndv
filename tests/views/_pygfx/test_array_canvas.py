@@ -110,3 +110,44 @@ def test_no_gpu_memory_leak_on_remove() -> None:
     assert sum(tracker.amounts.values()) <= baseline
 
     canvas.close()
+
+
+@pytest.mark.usefixtures("any_app")
+def test_deleting_host_widget_closes_qt_canvas() -> None:
+    """Deleting the widget hosting the canvas must close it in rendercanvas.
+
+    Qt deletes a child widget without a close event when its parent is deleted.
+    Without an explicit close, the canvas stays registered in rendercanvas' loop and
+    its `aboutToQuit` handler raises "wrapped C/C++ object of type QRenderWidget has
+    been deleted".
+    """
+    from ndv.views import gui_frontend
+    from ndv.views._app import GuiFrontend
+
+    if gui_frontend() != GuiFrontend.QT:
+        pytest.skip("Qt only")
+
+    from qtpy.QtCore import QCoreApplication, QEvent
+    from qtpy.QtWidgets import QVBoxLayout, QWidget
+
+    canvas = GfxArrayCanvas(ArrayViewerModel())
+    rc = canvas._canvas
+    group = rc._rc_canvas_group
+
+    host = QWidget()
+    QVBoxLayout(host).addWidget(canvas.frontend_widget())
+    host.show()
+    QCoreApplication.processEvents()
+    assert rc in group.get_canvases()
+
+    host.setParent(None)
+    host.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    gc.collect()
+
+    with pytest.raises(RuntimeError):
+        rc.objectName()  # the C++ widget is gone (binding-agnostic isdeleted)
+    assert rc.get_closed()
+    # what the loop does at quit: neither lists it nor touches its dead widget
+    assert rc not in group.get_canvases()
+    group.get_canvases(close_closed=True)
